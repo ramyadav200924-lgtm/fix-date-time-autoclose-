@@ -2178,6 +2178,241 @@ test('32. Updated Expiry Windows (15m=3h, 30m=6h, 1h=13h, 4h=50h) & 2x Setup Re-
   assert.ok(FutureSetupEngine);
 });
 
+test('33. Live Trade Risk Monitor: OFF default, manual order honesty, Sync unavailable, exclude/include, approved close, and duplicate-close protection', async () => {
+  const fs = await import('node:fs');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { BotDatabase } = await import('../backend/database/db.js');
+  const { OrderManager } = await import('../backend/orders/orderManager.js');
+  const { LiveTradeRiskMonitor } = await import('../backend/risk/liveTradeRiskMonitor.js');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rm-test-'));
+  try {
+    const db = new BotDatabase(tmpDir);
+    const om = new OrderManager();
+    const monitor = new LiveTradeRiskMonitor(db, om);
+
+    // Default config MUST be OFF and ALERT_ONLY
+    const initCfg = db.getRiskMonitorConfig();
+    assert.equal(initCfg.enabled, false);
+    assert.equal(initCfg.exitRuleMode, 'ALERT_ONLY');
+
+    // Build falling closed candles to trigger invalidation below SL=98
+    const fallingCandles = Array.from({ length: 40 }, (_, i) => {
+      const base = 110 - i * 0.5;
+      return {
+        time: 1700000000 + i * 900,
+        open: base + 0.3,
+        high: base + 0.5,
+        low: base - 0.5,
+        close: base - 0.3,
+        volume: 100 + i * 5,
+      };
+    });
+
+    let placedOrders = 0;
+    const mockClient: any = {
+      hasCredentials: () => true,
+      getCandles: async () => ({ candles: fallingCandles, latencyMs: 10 }),
+      getPositions: async () => ({
+        positions: [
+          { product_id: 101, product_symbol: 'BTCUSD', size: 2, entry_price: '100', mark_price: '92', margin: '20' },
+        ],
+        latencyMs: 10,
+      }),
+      getOpenOrders: async () => ({ orders: [], latencyMs: 10 }),
+      getOrders: async () => ({ orders: [], latencyMs: 10 }),
+      cancelAllOrders: async () => ({ success: true, latencyMs: 10 }),
+      cancelAllOrdersForProduct: async () => ({ success: true, latencyMs: 10 }),
+      cancelOrder: async () => ({ success: true, latencyMs: 10 }),
+      placeOrder: async (params: any) => {
+        placedOrders++;
+        assert.equal(params.reduce_only, true, 'Risk Monitor close MUST be reduce_only');
+        return {
+          order: { id: 9991, average_fill_price: '92', commission: '0.2' },
+          latencyMs: 10,
+        };
+      },
+      getFills: async () => ({
+        fills: [{ order_id: 9991, price: '92', commission: '0.2' }],
+        latencyMs: 10,
+      }),
+    };
+
+    const manualTrade: any = {
+      tradeId: 'EXCH_BTCUSD_101',
+      setupId: 'SETUP_EXCH_BTCUSD_123',
+      orderId: 'DELTA_POS_101',
+      exchange: 'Delta',
+      coin: 'BTCUSD',
+      productId: 101,
+      contractValue: 0.001,
+      isExchange: true,
+      instrumentType: 'Future',
+      side: 'BUY',
+      entryPrice: 100,
+      actualFillPrice: 100,
+      currentPrice: 92,
+      tp: 105, // default +5% placeholder
+      sl: 98,  // default -2% placeholder
+      quantity: 2,
+      capitalUsed: 20,
+      margin: 20,
+      leverage: 10,
+      fees: 0,
+      funding: 0,
+      realizedPnl: 0,
+      unrealizedPnl: -0.016,
+      pnlPercent: -0.08,
+      createdAt: new Date(Date.now() - 3600 * 1000).toISOString(),
+      status: 'OPEN',
+      executionType: 'EXCHANGE_LIVE',
+      timeframe: '15m',
+      strategy: 'Delta Exchange Live Order',
+      isSideChangedOrder: false,
+    };
+    db.saveTrade(manualTrade);
+
+    // 1. OFF mode -> zero snapshots, zero orders
+    const offSnaps = await monitor.evaluateAndMaybeClose({
+      syncHealthy: true,
+      lastExchangeSyncAt: new Date().toISOString(),
+      freshnessWindowSeconds: 60,
+      client: mockClient,
+      candlesByTradeId: new Map([[manualTrade.tradeId, fallingCandles]]),
+      products: [{ id: 101, symbol: 'BTCUSD', tick_size: '0.1', contract_value: '0.001' } as any],
+    });
+    assert.equal(offSnaps.length, 0);
+    assert.equal(placedOrders, 0);
+
+    // 2. ON + ALERT_ONLY -> manual order says "Original setup unavailable", placeholder SL/TP unverified, no close
+    monitor.updateConfig({ enabled: true, exitRuleMode: 'ALERT_ONLY' });
+    const alertSnaps = await monitor.evaluateAndMaybeClose({
+      syncHealthy: true,
+      lastExchangeSyncAt: new Date().toISOString(),
+      freshnessWindowSeconds: 60,
+      client: mockClient,
+      candlesByTradeId: new Map([[manualTrade.tradeId, fallingCandles]]),
+      products: [{ id: 101, symbol: 'BTCUSD', tick_size: '0.1', contract_value: '0.001' } as any],
+    });
+    assert.equal(alertSnaps.length, 1);
+    assert.equal(alertSnaps[0].originalSetupAvailable, false);
+    assert.equal(alertSnaps[0].originalSetupSide, 'Original setup unavailable');
+    assert.equal(alertSnaps[0].tpSlVerifiedOnExchange, false);
+    assert.equal(alertSnaps[0].tpPrice, null);
+    assert.equal(alertSnaps[0].slPrice, null);
+    assert.equal(placedOrders, 0);
+
+    // 3. Stale/failed sync -> status SYNC_UNAVAILABLE, stale PnL hidden, NO close even with STRUCTURE_INVALIDATION
+    monitor.updateConfig({ exitRuleMode: 'STRUCTURE_INVALIDATION' });
+    const staleSnaps = await monitor.evaluateAndMaybeClose({
+      syncHealthy: false,
+      lastExchangeSyncAt: null,
+      freshnessWindowSeconds: 60,
+      client: mockClient,
+      candlesByTradeId: new Map([[manualTrade.tradeId, fallingCandles]]),
+      products: [{ id: 101, symbol: 'BTCUSD', tick_size: '0.1', contract_value: '0.001' } as any],
+    });
+    assert.equal(staleSnaps[0].monitoringStatus, 'SYNC_UNAVAILABLE');
+    assert.equal(staleSnaps[0].pnlVerified, false);
+    assert.equal(staleSnaps[0].unrealizedPnl, null);
+    assert.equal(placedOrders, 0);
+
+    // 4. Exclude from monitor -> trade remains OPEN, NO close
+    monitor.excludePosition(manualTrade.tradeId);
+    const excludedSnaps = await monitor.evaluateAndMaybeClose({
+      syncHealthy: true,
+      lastExchangeSyncAt: new Date().toISOString(),
+      freshnessWindowSeconds: 60,
+      client: mockClient,
+      candlesByTradeId: new Map([[manualTrade.tradeId, fallingCandles]]),
+      products: [{ id: 101, symbol: 'BTCUSD', tick_size: '0.1', contract_value: '0.001' } as any],
+    });
+    assert.equal(excludedSnaps[0].monitoringStatus, 'EXCLUDED');
+    assert.equal(db.getTrades()[0].status, 'OPEN');
+    assert.equal(placedOrders, 0);
+
+    // 5. Re-add + healthy sync + STRUCTURE_INVALIDATION on BOT trade with real SL -> closes once & writes isolated history
+    monitor.includePosition(manualTrade.tradeId);
+    const botTrade: any = {
+      ...manualTrade,
+      tradeId: 'TRD_BOT_202',
+      setupId: 'SUP_BOT_202',
+      orderId: 'ORD_202',
+      productId: 102,
+      coin: 'ETHUSD',
+      contractValue: 0.01,
+      sl: 98,
+      tp: 115,
+      strategy: 'TIME_SERIES_MOMENTUM',
+      originalSetupSide: 'BUY',
+      isSideChangedOrder: false,
+    };
+    db.saveTrade(botTrade);
+    monitor.excludePosition(manualTrade.tradeId); // keep manual excluded for this check
+
+    const botClient: any = {
+      ...mockClient,
+      getPositions: async () => ({
+        positions:
+          placedOrders === 0
+            ? [{ product_id: 102, product_symbol: 'ETHUSD', size: 2, entry_price: '100', mark_price: '92', margin: '20' }]
+            : [],
+        latencyMs: 10,
+      }),
+    };
+
+    // Concurrent duplicate-close race test (Risk Monitor vs direct OrderManager close)
+    await Promise.all([
+      monitor.evaluateAndMaybeClose({
+        syncHealthy: true,
+        lastExchangeSyncAt: new Date().toISOString(),
+        freshnessWindowSeconds: 60,
+        client: botClient,
+        candlesByTradeId: new Map([[botTrade.tradeId, fallingCandles]]),
+        products: [{ id: 102, symbol: 'ETHUSD', tick_size: '0.1', contract_value: '0.01' } as any],
+      }),
+      om.closeTradeMarket(
+        botTrade,
+        92,
+        botClient,
+        [{ id: 102, symbol: 'ETHUSD', tick_size: '0.1', contract_value: '0.01' } as any],
+        undefined,
+        'Auto Close'
+      ),
+    ]);
+    assert.equal(placedOrders, 1, 'Concurrent close requests MUST send strictly 1 reduce_only order');
+
+    // 6. Verify external/already-closed position is NEVER credited to Live Trade Risk Monitor
+    const extTrade: any = {
+      ...botTrade,
+      tradeId: 'TRD_EXT_303',
+      productId: 103,
+      coin: 'SOLUSD',
+      status: 'OPEN',
+    };
+    db.saveTrade(extTrade);
+    const alreadyClosedClient: any = {
+      ...mockClient,
+      getPositions: async () => ({ positions: [], latencyMs: 10 }), // already gone on exchange!
+    };
+    await monitor.evaluateAndMaybeClose({
+      syncHealthy: true,
+      lastExchangeSyncAt: new Date().toISOString(),
+      freshnessWindowSeconds: 60,
+      client: alreadyClosedClient,
+      candlesByTradeId: new Map([[extTrade.tradeId, fallingCandles]]),
+      products: [{ id: 103, symbol: 'SOLUSD', tick_size: '0.01', contract_value: '1' } as any],
+    });
+    const extHistory = db.getRiskMonitorHistory().filter((h) => h.tradeId === 'TRD_EXT_303');
+    assert.equal(extHistory.length, 0, 'Externally closed position MUST NOT be credited to Live Trade Risk Monitor');
+    assert.equal(placedOrders, 1, 'Already-closed position MUST NOT send a new order');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+
 
 
 

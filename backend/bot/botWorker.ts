@@ -8,6 +8,7 @@ import { OrderManager, resolveContractValue, findMatchingProduct } from '../orde
 import { MoveForensicsEngine } from '../analysis/forensics.js';
 import { NewsResearchEngine } from '../analysis/newsResearch.js';
 import { PriceChangeDistributionEngine } from '../analysis/priceChangeDistribution.js';
+import { LiveTradeRiskMonitor } from '../risk/liveTradeRiskMonitor.js';
 import type { OrderbookDepthSnapshot } from '../analysis/quantEngine.js';
 import type {
   DeltaProduct,
@@ -19,6 +20,8 @@ import type {
   SetupHistoryRecord,
   PriceChangeDistributionState,
   CoinCountdownRecord,
+  RiskMonitorConfig,
+  RiskMonitorStatePayload,
 } from '../../src/types/index.js';
 
 export class SmartBotWorker {
@@ -31,6 +34,7 @@ export class SmartBotWorker {
   private forensicsEngine = new MoveForensicsEngine();
   private newsResearch = new NewsResearchEngine();
   private pcdEngine = new PriceChangeDistributionEngine();
+  private riskMonitor!: LiveTradeRiskMonitor;
 
   private isRunning = false;
   private isProcessingCycle = false;
@@ -120,6 +124,7 @@ export class SmartBotWorker {
       apiSecret: config.apiSecret,
       environment: config.environment,
     });
+    this.riskMonitor = new LiveTradeRiskMonitor(this.db, this.orderManager);
     if (this.client.hasCredentials()) {
       this.connectionState = 'CONNECTED';
     }
@@ -948,6 +953,13 @@ export class SmartBotWorker {
 
       // 4. Always monitor open positions & Auto Close rules even if new setup scanning is PAUSED
       await this.monitorActiveTrades();
+
+      // 4.5 Separate Live Trade Risk Monitor engine (strictly gated — zero impact when OFF)
+      if (this.db.getRiskMonitorConfig().enabled) {
+        await this.runRiskMonitorCycle().catch((err) => {
+          console.warn('[LiveTradeRiskMonitor] Cycle warning:', err?.message || err);
+        });
+      }
 
       if (this.botStatus !== 'RUNNING') {
         return;
@@ -4963,5 +4975,111 @@ export class SmartBotWorker {
       // Non-fatal orderbook miss
     }
     return null;
+  }
+
+  // ==========================================
+  // Live Trade Risk Monitor (Isolated Engine)
+  // ==========================================
+  private isRiskMonitorSyncHealthy(): boolean {
+    if (!this.client.hasCredentials()) return true; // Paper/virtual-only mode has no exchange sync dependency
+    return (
+      this.connectionState === 'CONNECTED' &&
+      this.lastPositionSyncSuccess &&
+      this.lastPositionSyncTime > 0 &&
+      Date.now() - this.lastPositionSyncTime <= this.AUTO_CLOSE_SYNC_FRESHNESS_MS
+    );
+  }
+
+  private async runRiskMonitorCycle(): Promise<void> {
+    if (!this.db.getRiskMonitorConfig().enabled) return;
+
+    const livePrices = new Map<string, number>();
+    for (const [sym, tk] of this.liveTickers.entries()) {
+      const px = parseFloat(String(tk?.mark_price || tk?.close || '0'));
+      if (Number.isFinite(px) && px > 0) {
+        livePrices.set(sym, px);
+      }
+    }
+
+    let openExchangeOrders: any[] | undefined;
+    if (this.client.hasCredentials() && this.isRiskMonitorSyncHealthy()) {
+      try {
+        const ordRes = await this.client.getOrders('open');
+        if ('orders' in ordRes && Array.isArray(ordRes.orders)) {
+          openExchangeOrders = ordRes.orders;
+        }
+      } catch {
+        // Non-fatal: unverified SL/TP will be labeled clearly
+      }
+    }
+
+    await this.riskMonitor.evaluateAndMaybeClose({
+      syncHealthy: this.isRiskMonitorSyncHealthy(),
+      lastExchangeSyncAt:
+        this.lastPositionSyncTime > 0 ? new Date(this.lastPositionSyncTime).toISOString() : null,
+      freshnessWindowSeconds: Math.round(this.AUTO_CLOSE_SYNC_FRESHNESS_MS / 1000),
+      livePrices,
+      products: this.products,
+      client: this.client,
+      openExchangeOrders,
+      onTradeClosed: (closedTrade, exactRule) => {
+        this.coinCloseCooldowns.set(closedTrade.coin, {
+          closedAt: Date.now(),
+          reason: 'Live Trade Risk Monitor',
+        });
+        this.db.logCommand(
+          `RISK_MONITOR_CLOSE: ${closedTrade.coin}`,
+          `Closed via Live Trade Risk Monitor (${exactRule}). Exit: $${closedTrade.exitPrice || 0}.`,
+          'SUCCESS'
+        );
+      },
+    });
+  }
+
+  public async getRiskMonitorState(forceRefresh = false): Promise<RiskMonitorStatePayload> {
+    const config = this.db.getRiskMonitorConfig();
+    if (config.enabled && (forceRefresh || this.riskMonitor.getSnapshots().length === 0)) {
+      await this.runRiskMonitorCycle().catch(() => {});
+    }
+    return {
+      config,
+      lastExchangeSyncAt:
+        this.lastPositionSyncTime > 0 ? new Date(this.lastPositionSyncTime).toISOString() : null,
+      syncHealthy: this.isRiskMonitorSyncHealthy(),
+      freshnessWindowSeconds: Math.round(this.AUTO_CLOSE_SYNC_FRESHNESS_MS / 1000),
+      snapshots: config.enabled ? this.riskMonitor.getSnapshots() : [],
+      history: this.riskMonitor.getHistory(),
+    };
+  }
+
+  public async updateRiskMonitorConfig(partial: Partial<RiskMonitorConfig>): Promise<RiskMonitorStatePayload> {
+    this.riskMonitor.updateConfig(partial);
+    if (this.db.getRiskMonitorConfig().enabled) {
+      await this.runRiskMonitorCycle().catch(() => {});
+    }
+    return this.getRiskMonitorState(false);
+  }
+
+  public async excludeRiskMonitorPosition(tradeId: string): Promise<RiskMonitorStatePayload> {
+    this.riskMonitor.excludePosition(tradeId);
+    return this.getRiskMonitorState(true);
+  }
+
+  public async includeRiskMonitorPosition(tradeId: string): Promise<RiskMonitorStatePayload> {
+    this.riskMonitor.includePosition(tradeId);
+    return this.getRiskMonitorState(true);
+  }
+
+  public clearRiskMonitorHistory(): RiskMonitorStatePayload {
+    this.riskMonitor.clearHistory();
+    return {
+      config: this.db.getRiskMonitorConfig(),
+      lastExchangeSyncAt:
+        this.lastPositionSyncTime > 0 ? new Date(this.lastPositionSyncTime).toISOString() : null,
+      syncHealthy: this.isRiskMonitorSyncHealthy(),
+      freshnessWindowSeconds: Math.round(this.AUTO_CLOSE_SYNC_FRESHNESS_MS / 1000),
+      snapshots: this.db.getRiskMonitorConfig().enabled ? this.riskMonitor.getSnapshots() : [],
+      history: [],
+    };
   }
 }

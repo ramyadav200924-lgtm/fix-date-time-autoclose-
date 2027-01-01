@@ -840,3 +840,108 @@ export interface TimeframeStats {
   confluenceScore: number;
   isCurrentActive: boolean;
 }
+
+// ==========================================
+// Live Trade Risk Monitor (Separate Engine)
+// ==========================================
+export type RiskMonitorExitRuleMode =
+  | 'ALERT_ONLY'
+  | 'STRUCTURE_INVALIDATION'
+  | 'MULTI_INDICATOR_EXIT'
+  | 'HIGH_NOISE_ENTROPY';
+
+export interface RiskMonitorConfig {
+  enabled: boolean;
+  exitRuleMode: RiskMonitorExitRuleMode;
+  excludedTradeIds: string[];
+  excludedCoins: string[];
+}
+
+export interface RiskMonitorRuleCheck {
+  name: string;
+  category: 'TREND' | 'STRUCTURE' | 'MOMENTUM' | 'VOLUME' | 'QUANT' | 'INVALIDATION';
+  status: 'VALID' | 'INVALID' | 'NEUTRAL';
+  value: string;
+  detail: string;
+}
+
+export interface RiskMonitorSnapshot {
+  tradeId: string;
+  orderId?: string;
+  setupId?: string;
+  productId?: number;
+  coin: string;
+  orderSource: 'BOT_VIRTUAL' | 'BOT_EXCHANGE' | 'MANUAL_EXCHANGE';
+  originalSetupAvailable: boolean;
+  originalSetupSide: 'BUY' | 'SELL' | 'Original setup unavailable';
+  actualSide: 'BUY' | 'SELL';
+  sideChangeApplied: boolean;
+  strategyLabel: string;
+  timeframe: string;
+  entryPrice: number;
+  triggerPrice: number | null;
+  currentPrice: number;
+  distanceFromTrigger: number | null;
+  distanceFromTriggerPercent: number | null;
+  quantity: number;
+  unrealizedPnl: number | null;
+  pnlPercent: number | null;
+  pnlPercentBasis: string;
+  pnlVerified: boolean;
+  tpPrice: number | null;
+  slPrice: number | null;
+  tpSlVerifiedOnExchange: boolean;
+  slTpNote: string;
+  setupValidity: 'VALID' | 'WARNING' | 'INVALID' | 'UNAVAILABLE';
+  invalidationLevel: number | null;
+  invalidationCondition: string;
+  pullbackStatus: string;
+  trendStatus: string;
+  ruleChecks: RiskMonitorRuleCheck[];
+  validRulesCount: number;
+  invalidRulesCount: number;
+  exitRuleLabel: string;
+  exitRuleTriggerLevel: string;
+  monitoringStatus: 'MONITORING' | 'EXCLUDED' | 'SYNC_UNAVAILABLE' | 'CLOSE_PENDING' | 'ALERT_TRIGGERED';
+  closeReason: string;
+  isExcluded: boolean;
+  lastExchangeSyncAt: string | null;
+  lastEvaluatedAt: string;
+  nettingNote: string;
+  uncertainEstimateNote: string;
+}
+
+export interface RiskMonitorHistoryRecord {
+  id: string;
+  tradeId: string;
+  orderId?: string;
+  productId?: number;
+  coin: string;
+  orderSource: 'BOT_VIRTUAL' | 'BOT_EXCHANGE' | 'MANUAL_EXCHANGE';
+  originalSetupSide: 'BUY' | 'SELL' | 'Original setup unavailable';
+  actualSide: 'BUY' | 'SELL';
+  sideChangeApplied: boolean;
+  entryAt: string;
+  exitAt: string;
+  entryPrice: number;
+  exitPrice: number | null;
+  quantity: number;
+  fees: number;
+  realizedNetPnl: number | null;
+  pnlPercent: number | null;
+  pnlPercentBasis: string;
+  pnlVerified: boolean;
+  result: 'PROFIT' | 'LOSS' | 'BREAK_EVEN' | 'PENDING_VERIFICATION';
+  closeReason: 'Live Trade Risk Monitor';
+  exactRuleTriggered: string;
+}
+
+export interface RiskMonitorStatePayload {
+  config: RiskMonitorConfig;
+  lastExchangeSyncAt: string | null;
+  syncHealthy: boolean;
+  freshnessWindowSeconds: number;
+  snapshots: RiskMonitorSnapshot[];
+  history: RiskMonitorHistoryRecord[];
+}
+

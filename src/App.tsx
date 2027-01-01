@@ -20,6 +20,7 @@ import { CountdownSection } from './components/CountdownSection.js';
 import { NotificationToasts, type InAppAlert } from './components/NotificationToasts.js';
 import { PriceChangeDistributionView } from './components/PriceChangeDistributionView.js';
 import { AITradeForensicsModal } from './components/AITradeForensicsModal.js';
+import { LiveTradeRiskMonitorView } from './components/LiveTradeRiskMonitorView.js';
 import { deltaWsService, type DeltaLiveTickerTick, type DeltaWsStatus } from './services/deltaWebSocket.js';
 import { alertService } from './utils/audioAlert.js';
 import type {
@@ -1818,6 +1819,8 @@ export default function App() {
             onSyncTrades={handleSyncTrades}
           />
         )}
+
+        {activeTab === 'riskMonitor' && <LiveTradeRiskMonitorView />}
 
         {activeTab === 'reports' && (
           <ReportsLearningView

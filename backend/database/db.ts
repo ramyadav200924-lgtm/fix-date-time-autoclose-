@@ -9,6 +9,8 @@ import type {
   HistoricalForensicMove,
   SetupHistoryRecord,
   CoinCountdownRecord,
+  RiskMonitorConfig,
+  RiskMonitorHistoryRecord,
 } from '../../src/types/index.js';
 
 export interface BotDatabaseData {
@@ -21,7 +23,16 @@ export interface BotDatabaseData {
   forensics: HistoricalForensicMove[];
   commandLogs: Array<{ id: string; timestamp: string; command: string; output: string; status: 'SUCCESS' | 'ERROR' }>;
   countdowns: CoinCountdownRecord[];
+  riskMonitorConfig?: RiskMonitorConfig;
+  riskMonitorHistory?: RiskMonitorHistoryRecord[];
 }
+
+const DEFAULT_RISK_MONITOR_CONFIG: RiskMonitorConfig = {
+  enabled: false,
+  exitRuleMode: 'ALERT_ONLY',
+  excludedTradeIds: [],
+  excludedCoins: [],
+};
 
 const DEFAULT_CONFIG: ExchangeConfig = {
   apiKey: process.env.DELTA_API_KEY || '',
@@ -299,6 +310,17 @@ export class BotDatabase {
           forensics: parsed.forensics || [],
           commandLogs: parsed.commandLogs || [],
           countdowns: parsed.countdowns || [],
+          riskMonitorConfig: {
+            ...DEFAULT_RISK_MONITOR_CONFIG,
+            ...(parsed.riskMonitorConfig || {}),
+            excludedTradeIds: Array.isArray(parsed.riskMonitorConfig?.excludedTradeIds)
+              ? parsed.riskMonitorConfig.excludedTradeIds
+              : [],
+            excludedCoins: Array.isArray(parsed.riskMonitorConfig?.excludedCoins)
+              ? parsed.riskMonitorConfig.excludedCoins
+              : [],
+          },
+          riskMonitorHistory: Array.isArray(parsed.riskMonitorHistory) ? parsed.riskMonitorHistory : [],
         };
       }
     } catch (e) {
@@ -315,6 +337,8 @@ export class BotDatabase {
       forensics: [],
       commandLogs: [],
       countdowns: [],
+      riskMonitorConfig: { ...DEFAULT_RISK_MONITOR_CONFIG },
+      riskMonitorHistory: [],
     };
   }
 
@@ -802,6 +826,57 @@ export class BotDatabase {
 
   public clearAllCountdowns(): void {
     this.data.countdowns = [];
+    this.persist();
+  }
+
+  // Live Trade Risk Monitor (Separate Engine Storage)
+  public getRiskMonitorConfig(): RiskMonitorConfig {
+    const cfg = this.data.riskMonitorConfig || DEFAULT_RISK_MONITOR_CONFIG;
+    return {
+      enabled: Boolean(cfg.enabled),
+      exitRuleMode: cfg.exitRuleMode || 'ALERT_ONLY',
+      excludedTradeIds: Array.isArray(cfg.excludedTradeIds) ? [...cfg.excludedTradeIds] : [],
+      excludedCoins: Array.isArray(cfg.excludedCoins) ? [...cfg.excludedCoins] : [],
+    };
+  }
+
+  public updateRiskMonitorConfig(partial: Partial<RiskMonitorConfig>): RiskMonitorConfig {
+    const current = this.getRiskMonitorConfig();
+    const next: RiskMonitorConfig = {
+      enabled: partial.enabled !== undefined ? Boolean(partial.enabled) : current.enabled,
+      exitRuleMode: partial.exitRuleMode !== undefined ? partial.exitRuleMode : current.exitRuleMode,
+      excludedTradeIds: Array.isArray(partial.excludedTradeIds)
+        ? Array.from(new Set(partial.excludedTradeIds.filter(Boolean)))
+        : current.excludedTradeIds,
+      excludedCoins: Array.isArray(partial.excludedCoins)
+        ? Array.from(new Set(partial.excludedCoins.filter(Boolean)))
+        : current.excludedCoins,
+    };
+    this.data.riskMonitorConfig = next;
+    this.persist();
+    return this.getRiskMonitorConfig();
+  }
+
+  public getRiskMonitorHistory(): RiskMonitorHistoryRecord[] {
+    return Array.isArray(this.data.riskMonitorHistory) ? [...this.data.riskMonitorHistory] : [];
+  }
+
+  public addRiskMonitorHistory(record: RiskMonitorHistoryRecord): void {
+    if (!Array.isArray(this.data.riskMonitorHistory)) {
+      this.data.riskMonitorHistory = [];
+    }
+    const exists = this.data.riskMonitorHistory.some((h) => h.tradeId === record.tradeId && h.exitAt === record.exitAt);
+    if (!exists) {
+      this.data.riskMonitorHistory.unshift(record);
+      if (this.data.riskMonitorHistory.length > 500) {
+        this.data.riskMonitorHistory.pop();
+      }
+      this.persist();
+    }
+  }
+
+  public clearRiskMonitorHistory(): void {
+    this.data.riskMonitorHistory = [];
     this.persist();
   }
 }

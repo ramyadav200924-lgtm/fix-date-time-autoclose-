@@ -15,6 +15,7 @@ import {
   Archive,
   BarChart3,
   Clock,
+  ShieldAlert,
 } from 'lucide-react';
 
 export const TABS = [
@@ -29,6 +30,7 @@ export const TABS = [
   { id: 'arbitrage', label: 'Arbitrage Setup', icon: Shuffle },
   { id: 'backtest', label: 'Backtest', icon: LineChart },
   { id: 'orders', label: 'Live Orders', icon: ShoppingCart },
+  { id: 'riskMonitor', label: 'Live Trade Risk Monitor', icon: ShieldAlert },
   { id: 'reports', label: 'Reports & Learning', icon: FileText },
   { id: 'errors', label: 'Error Center', icon: AlertOctagon },
   { id: 'command', label: 'Command Center', icon: Terminal },

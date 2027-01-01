@@ -1227,6 +1227,82 @@ export function createApiRouter(worker: SmartBotWorker): Router {
     }
   });
 
+  // 17e. Live Trade Risk Monitor (Separate Engine)
+  const ALLOWED_RISK_MONITOR_MODES = new Set([
+    'ALERT_ONLY',
+    'STRUCTURE_INVALIDATION',
+    'MULTI_INDICATOR_EXIT',
+    'HIGH_NOISE_ENTROPY',
+  ]);
+
+  router.get('/risk-monitor', async (req, res) => {
+    try {
+      const refresh = String(req.query.refresh || '') === 'true';
+      const state = await worker.getRiskMonitorState(refresh);
+      res.json({ success: true, ...state });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to load Live Trade Risk Monitor' });
+    }
+  });
+
+  router.post('/risk-monitor/config', async (req, res) => {
+    try {
+      const body = req.body || {};
+      const partial: Record<string, any> = {};
+      if (body.enabled !== undefined) {
+        if (typeof body.enabled !== 'boolean') {
+          return res.status(400).json({ success: false, error: 'enabled must be a boolean' });
+        }
+        partial.enabled = body.enabled;
+      }
+      if (body.exitRuleMode !== undefined) {
+        if (!ALLOWED_RISK_MONITOR_MODES.has(String(body.exitRuleMode))) {
+          return res.status(400).json({ success: false, error: 'Invalid exitRuleMode' });
+        }
+        partial.exitRuleMode = String(body.exitRuleMode);
+      }
+      const state = await worker.updateRiskMonitorConfig(partial);
+      res.json({ success: true, ...state });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to update Risk Monitor config' });
+    }
+  });
+
+  router.post('/risk-monitor/exclude', async (req, res) => {
+    try {
+      const tradeId = String(req.body?.tradeId || '').trim();
+      if (!tradeId) {
+        return res.status(400).json({ success: false, error: 'tradeId is required' });
+      }
+      const state = await worker.excludeRiskMonitorPosition(tradeId);
+      res.json({ success: true, ...state });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to exclude position' });
+    }
+  });
+
+  router.post('/risk-monitor/include', async (req, res) => {
+    try {
+      const tradeId = String(req.body?.tradeId || '').trim();
+      if (!tradeId) {
+        return res.status(400).json({ success: false, error: 'tradeId is required' });
+      }
+      const state = await worker.includeRiskMonitorPosition(tradeId);
+      res.json({ success: true, ...state });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to re-add position' });
+    }
+  });
+
+  router.post('/risk-monitor/history/clear', (req, res) => {
+    try {
+      const state = worker.clearRiskMonitorHistory();
+      res.json({ success: true, ...state });
+    } catch (err: any) {
+      res.status(500).json({ success: false, error: err?.message || 'Failed to clear Risk Monitor history' });
+    }
+  });
+
   // 18. Bot Control Actions
   router.post('/bot/action', (req, res) => {
     const { action } = req.body;
